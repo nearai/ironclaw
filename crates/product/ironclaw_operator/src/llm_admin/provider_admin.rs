@@ -618,27 +618,40 @@ fn provider_info(
     active: Option<&ActiveLlmSelection>,
     verbose: bool,
 ) -> RebornProviderInfo {
-    let active_for_provider = active
-        .and_then(|selection| selection.canonical_provider_id.as_deref())
-        .is_some_and(|provider_id| provider_id.eq_ignore_ascii_case(&def.id));
-    let active_model = active_for_provider.then(|| {
-        active
-            .and_then(|selection| selection.model.clone())
+    let active = active.filter(|selection| {
+        selection
+            .canonical_provider_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&def.id))
+    });
+    let active_model = active.map(|selection| {
+        selection
+            .model
+            .clone()
             .unwrap_or_else(|| def.default_model.clone())
     });
     RebornProviderInfo {
         id: def.id.clone(),
         description: def.description.clone(),
         default_model: def.default_model.clone(),
-        active: active_for_provider,
+        active: active.is_some(),
         active_model,
         metadata: verbose.then(|| RebornProviderMetadata {
             aliases: def.aliases.clone(),
             protocol: provider_protocol_wire_name(def.protocol),
             model_env: def.model_env.clone(),
-            api_key_env: def.api_key_env.clone(),
+            api_key_env: active
+                .and_then(|slot| slot.api_key_env.clone())
+                .or_else(|| def.api_key_env.clone()),
             api_key_required: def.api_key_required,
-            base_url: def.default_base_url.clone(),
+            base_url: active
+                .and_then(|slot| slot.base_url.clone())
+                .or_else(|| {
+                    def.base_url_env
+                        .as_deref()
+                        .and_then(ironclaw_common::env_helpers::env_or_override)
+                })
+                .or_else(|| def.default_base_url.clone()),
             credential_kind: def.setup.as_ref().map(|setup| setup.kind()),
             accepts_api_key: def.api_key_env.is_some()
                 || def
@@ -715,6 +728,27 @@ mod tests {
             active.base_url.as_deref(),
             Some("https://api.openai.com/v1")
         );
+    }
+
+    #[test]
+    fn provider_metadata_preserves_discovery_and_active_endpoint() {
+        let registry = ProviderRegistry::new(serde_json::from_str(providers_stub_json()).unwrap());
+        let def = registry
+            .find(EXAMPLE_OVERLAY_PROVIDER_ID)
+            .expect("example provider");
+        let endpoint = "https://regional.example.test/v1";
+        let active =
+            active_selection_from_resolved(&dedicated(&def.id, "model", endpoint), &registry);
+        let metadata = provider_info(def, Some(&active), true)
+            .metadata
+            .expect("verbose metadata");
+        assert!(metadata.can_list_models);
+        assert_eq!(metadata.base_url.as_deref(), Some(endpoint));
+
+        let inactive = provider_info(def, None, true)
+            .metadata
+            .expect("verbose metadata");
+        assert_eq!(inactive.base_url, def.default_base_url);
     }
 
     #[test]

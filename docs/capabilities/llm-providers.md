@@ -228,7 +228,7 @@ MINIMAX_API_KEY=...
 
 The default model is `MiniMax-M2.7`. With MiniMax configured, select **Fetch models** in model settings to load the IDs available to your API key, including `MiniMax-M4` when advertised. You can also set `MINIMAX_MODEL` explicitly.
 
-To use the China mainland endpoint, set:
+Model discovery uses the configured endpoint and API key. To use the China mainland endpoint, set:
 
 ```env
 MINIMAX_BASE_URL=https://api.minimaxi.com/v1
