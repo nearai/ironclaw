@@ -672,6 +672,20 @@ mod tests {
         assert_eq!(tf.default_model, "custom-model", "user override should win");
     }
 
+    #[test]
+    fn minimax_setup_exposes_model_discovery() {
+        let registry = ProviderRegistry::new(
+            serde_json::from_str(include_str!("../assets/providers.json")).unwrap(),
+        );
+        let minimax = registry.find("minimax").expect("built-in MiniMax provider");
+        assert!(
+            minimax
+                .setup
+                .as_ref()
+                .is_some_and(SetupHint::can_list_models)
+        );
+    }
+
     /// Regression for nearai/ironclaw#3734: NEAR AI is a dual-auth
     /// (session token + API key) provider whose `/v1/models` endpoint
     /// accepts either credential. Its `SetupHint::SessionToken` entry

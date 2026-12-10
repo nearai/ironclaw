@@ -478,7 +478,7 @@
       "secret_name": "llm_minimax_api_key",
       "key_url": "https://platform.minimax.io",
       "display_name": "MiniMax",
-      "can_list_models": false
+      "can_list_models": true
     }
   },
   {

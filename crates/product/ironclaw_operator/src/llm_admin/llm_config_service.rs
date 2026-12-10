@@ -442,9 +442,25 @@ impl RebornLlmConfigService {
             .filter(|model| !model.trim().is_empty())
             .unwrap_or_default();
 
-        let definition = custom_definition(&request.provider_id, protocol, base_url.clone(), model);
+        let trusted = self.matching_probe_metadata(request, protocol).await?;
+        // When using a configured credential, take both its source and its
+        // destination from the same server-side provider description.
+        let base_url = trusted
+            .as_ref()
+            .and_then(|meta| meta.base_url.clone())
+            .or(base_url);
+        let mut definition =
+            custom_definition(&request.provider_id, protocol, base_url.clone(), model);
+        if request.api_key.is_none()
+            && let Some(meta) = &trusted
+            && meta
+                .base_url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty())
+        {
+            definition.api_key_env = meta.api_key_env.clone();
+        }
         let registry = ProviderRegistry::new(vec![definition]);
-        let stored_key_allowed = self.probe_matches_persisted_provider(request).await?;
         let selection = LlmSlotSelection {
             provider_id: Some(request.provider_id.clone()),
             model: request
@@ -461,12 +477,11 @@ impl RebornLlmConfigService {
             }
         })?;
 
-        // Prefer the request's inline key. Stored operator credentials are only
-        // safe when the probe targets the persisted provider endpoint; otherwise
-        // a caller-controlled base_url could exfiltrate that key.
+        // Inline keys take precedence over stored keys, which in turn take
+        // precedence over the matched provider's environment key.
         if let Some(key) = request.api_key.as_ref() {
             apply_stored_api_key(&mut config, key.clone());
-        } else if stored_key_allowed {
+        } else if trusted.is_some() {
             if let Some(stored) = self
                 .keys
                 .read(&request.provider_id)
@@ -490,9 +505,8 @@ impl RebornLlmConfigService {
                     .to_string(),
             });
         }
-        // Otherwise there is neither an inline key nor a stored key to protect,
-        // so probe keyless — local OpenAI-compatible endpoints (e.g. Ollama)
-        // need no auth and must not be blocked behind a phantom key requirement.
+        // Unconfigured local OpenAI-compatible endpoints (e.g. Ollama) can
+        // still be probed without a key.
 
         let session = ironclaw_llm::create_session_manager(config.session.clone()).await;
         ironclaw_llm::build_static_provider_chain(&config, session)
@@ -500,27 +514,27 @@ impl RebornLlmConfigService {
             .map_err(|_| LlmConfigServiceError::Unavailable)
     }
 
-    async fn probe_matches_persisted_provider(
+    async fn matching_probe_metadata(
         &self,
         request: &LlmProbeRequest,
-    ) -> Result<bool, LlmConfigServiceError> {
-        let providers_path = self.boot.home().providers_file_path();
-        let provider_id = request.provider_id.clone();
-        let registry = tokio::task::spawn_blocking(move || {
-            ironclaw_llm::ProviderRegistry::try_load_from_path(Some(providers_path.as_path()))
-        })
-        .await
-        .map_err(|_| LlmConfigServiceError::Unavailable)?
-        .map_err(|_| LlmConfigServiceError::Unavailable)?;
-        let Some(definition) = registry.find(&provider_id) else {
-            return Ok(false);
+        protocol: ProviderProtocol,
+    ) -> Result<Option<crate::RebornProviderMetadata>, LlmConfigServiceError> {
+        let admin = self.admin();
+        let id = request.provider_id.clone();
+        let list = tokio::task::spawn_blocking(move || admin.list(Some(&id), true))
+            .await
+            .map_err(|_| LlmConfigServiceError::Unavailable)?;
+        let mut list = match list {
+            Ok(list) => list,
+            Err(crate::RebornProviderAdminError::UnknownProvider { .. }) => return Ok(None),
+            Err(error) => return Err(map_admin_error(error)),
         };
-        let Some(protocol) = parse_adapter(&request.adapter) else {
-            return Ok(false);
-        };
-        Ok(protocol == definition.protocol
-            && normalized_endpoint(request.base_url.as_deref())
-                == normalized_endpoint(definition.default_base_url.as_deref()))
+        let metadata = list.providers.pop().and_then(|info| info.metadata);
+        Ok(metadata.filter(|meta| {
+            parse_adapter(&meta.protocol) == Some(protocol)
+                && normalized_endpoint(request.base_url.as_deref())
+                    == normalized_endpoint(meta.base_url.as_deref())
+        }))
     }
 
     async fn admin_list_async(
@@ -2557,11 +2571,11 @@ mod tests {
             .expect("nearai provider in snapshot")
     }
 
-    struct NearAiSnapshotEnvGuard {
+    struct SnapshotEnvGuard {
         snapshots: Vec<ironclaw_common::env_helpers::RuntimeEnvSnapshot>,
     }
 
-    impl Drop for NearAiSnapshotEnvGuard {
+    impl Drop for SnapshotEnvGuard {
         fn drop(&mut self) {
             for snapshot in self.snapshots.drain(..).rev() {
                 ironclaw_common::env_helpers::restore_runtime_env(snapshot);
@@ -2571,7 +2585,7 @@ mod tests {
 
     /// Mask NEARAI_* entries so developer shell env cannot leak into snapshot
     /// assertions. The guard restores the exact prior runtime overlay state.
-    fn clear_nearai_snapshot_env() -> NearAiSnapshotEnvGuard {
+    fn clear_nearai_snapshot_env() -> SnapshotEnvGuard {
         let keys = ["NEARAI_API_KEY", "NEARAI_BASE_URL"];
         let snapshots = keys
             .iter()
@@ -2580,7 +2594,7 @@ mod tests {
         for key in keys {
             ironclaw_common::env_helpers::mask_runtime_env(key);
         }
-        NearAiSnapshotEnvGuard { snapshots }
+        SnapshotEnvGuard { snapshots }
     }
 
     /// nearai has exactly one default now — cloud — regardless of whether an
@@ -2670,6 +2684,77 @@ mod tests {
                 .expect("write response");
         });
         format!("http://{address}/v1")
+    }
+
+    #[tokio::test]
+    async fn configured_region_discovers_models_with_its_environment_key() {
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+        use ironclaw_common::env_helpers::{set_runtime_env, snapshot_runtime_env};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let regional_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                if headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    == Some("Bearer local-test-key")
+                {
+                    Ok(axum::Json(
+                        serde_json::json!({"data": [{"id": "MiniMax-M4"}]}),
+                    ))
+                } else {
+                    Err(StatusCode::UNAUTHORIZED)
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Unique overlay names keep this test independent of a developer's provider credentials.
+        let key_var = "IRONCLAW_TEST_DISCOVERY_REGION_KEY";
+        let url_var = "IRONCLAW_TEST_DISCOVERY_REGION_URL";
+        let _restore = SnapshotEnvGuard {
+            snapshots: vec![snapshot_runtime_env(key_var), snapshot_runtime_env(url_var)],
+        };
+        set_runtime_env(key_var, "local-test-key");
+        set_runtime_env(url_var, &regional_url);
+        let temp = tempfile::tempdir().unwrap();
+        let boot = boot_for_home(temp.path());
+        let registry = ProviderRegistry::try_load_from_path(None).unwrap();
+        let mut def = registry.find("minimax").unwrap().clone();
+        def.api_key_env = Some(key_var.to_string());
+        def.base_url_env = Some(url_var.to_string());
+        ProviderRepo::new(boot.home().providers_file_path())
+            .upsert(def)
+            .unwrap();
+
+        let service = RebornLlmConfigService::new(boot, key_store());
+        let request = probe_request("minimax", &regional_url, None);
+        let result = service.list_models(caller(), request).await.unwrap();
+        assert!(
+            result.ok,
+            "configured provider should authenticate model discovery"
+        );
+        assert_eq!(result.models, ["MiniMax-M4"]);
+        let snapshot = service.snapshot(caller()).await.unwrap();
+        let provider = snapshot
+            .providers
+            .iter()
+            .find(|p| p.id == "minimax")
+            .unwrap();
+        assert!(provider.can_list_models);
+        assert_eq!(provider.base_url.as_deref(), Some(regional_url.as_str()));
+        let old_endpoint = probe_request("minimax", "https://api.minimax.io/v1", None);
+        assert!(
+            service
+                .matching_probe_metadata(&old_endpoint, ProviderProtocol::OpenAiCompletions)
+                .await
+                .unwrap()
+                .is_none(),
+            "the catalog default must not select configured credentials after a regional override"
+        );
+        server.abort();
     }
 
     #[tokio::test]
