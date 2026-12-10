@@ -87,7 +87,7 @@ provider's administrator-approved allowlist can be selected.
 | NVIDIA                | `nvidia`            | `NVIDIA_API_KEY`       | NIM API                                       |
 | Venice                | `venice`            | `VENICE_API_KEY`       | Privacy-focused inference                     |
 | Z.AI                  | `zai`               | `ZAI_API_KEY`          | GLM models                                    |
-| MiniMax               | `minimax`           | `MINIMAX_API_KEY`      | MiniMax-M2 models                             |
+| MiniMax               | `minimax`           | `MINIMAX_API_KEY`      | OpenAI-compatible chat models                 |
 | Cloudflare Workers AI | `cloudflare`        | `CLOUDFLARE_API_KEY`   | Workers AI                                    |
 | io.net                | `ionet`             | `IONET_API_KEY`        | Intelligence API                              |
 | Yandex AI Studio      | `yandex`            | `YANDEX_API_KEY`       | YandexGPT models                              |
@@ -219,14 +219,14 @@ Pull a model first: `ollama pull llama3.2`
 
 ## MiniMax
 
-[MiniMax](https://platform.minimax.io) provides high-performance language models with 204,800 token context windows.
+The MiniMax provider uses the OpenAI-compatible API.
 
 ```env
 LLM_BACKEND=minimax
 MINIMAX_API_KEY=...
 ```
 
-Available models: `MiniMax-M2.7` (default), `MiniMax-M2.7-highspeed`, `MiniMax-M2.5`, `MiniMax-M2.5-highspeed`
+The default model is `MiniMax-M2.7`. With MiniMax configured, select **Fetch models** in model settings to load the IDs available to your API key, including `MiniMax-M4` when advertised. You can also set `MINIMAX_MODEL` explicitly.
 
 To use the China mainland endpoint, set:
 
